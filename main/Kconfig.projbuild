@@ -1,0 +1,42 @@
+menu "Elder Alert 固件配置"
+
+    config ELDER_ALERT_LD2410B_UART_TEST
+        bool "启用 LD2410B 毫米波雷达 UART 独立测试模式"
+        default n
+        help
+            开启后固件仅运行 LD2410B 串口读取测试，不启动主业务逻辑。
+
+    config ELDER_ALERT_INMP441_LEVEL_TEST
+        bool "启用 INMP441 麦克风音量串口测试模式"
+        default n
+        help
+            开启后固件仅循环采集并打印 INMP441 音量统计，不启动主业务逻辑。
+
+    config ELDER_ALERT_INMP441_UPLOAD_TEST
+        bool "启用语音录制与云端 ASR/TTS 交互功能"
+        default y
+        help
+            允许通过 GPIO17 录音键录制短音频并上传至云端 ASR，随后半双工切换功放播报回复。
+
+    config ELDER_ALERT_INMP441_UPLOAD_RECORD_MS
+        int "单次按键录音时长 (ms)"
+        depends on ELDER_ALERT_INMP441_UPLOAD_TEST
+        range 1000 10000
+        default 3000
+        help
+            GPIO17 触发语音录制时的采样时长（毫秒）。
+
+    config ELDER_ALERT_MAX98357A_OUTPUT_TEST
+        bool "启用开机功放 3 声提示音自检"
+        default n
+        help
+            开机初始化阶段通过 MAX98357A 播放 3 声 1kHz 测试音。
+
+    config ELDER_ALERT_MAX98357A_UPLOAD_OK_PROMPT
+        bool "语音上传成功后播报云端 TTS 或本地兜底提示音"
+        depends on ELDER_ALERT_INMP441_UPLOAD_TEST
+        default y
+        help
+            上传 ASR 成功后半双工切换至 MAX98357A 播报云端 TTS 回复；若失败则回退本地提示音。
+
+endmenu

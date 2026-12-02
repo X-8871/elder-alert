@@ -1,28 +1,26 @@
 /**
  * @file main.c
- * @brief 系统入口 —— app_main() 是整个固件的"总指挥部"。
+ * @brief 系统入口 —— app_main() 负责初始化与实时核心调度，并通过 FreeRTOS 多任务解耦网络与音频阻塞操作。
  *
- * 【学弟必读：这个文件做什么？】
- * 把 main.c 想象成一个乐队的指挥：
- * - 她不亲自演奏任何乐器（不直接操作 GPIO/I2C/ADC）
- * - 她告诉各个声部什么时候进、什么时候停（初始化顺序、主循环调度）
- * - 她确保整个乐队节奏统一（外层 2s 采样 + 内层 100ms 服务）
- *
- * 代码阅读顺序建议：
- *   1. 先看本文件顶部的"系统总架构说明"
- *   2. 看 app_main() 的 9 步初始化顺序
- *   3. 看主循环 while(1) 的执行流程
- *   4. 再跳到 components/Middlewares/ 看各模块具体实现
- *   5. 最后看 components/BSP/ 的硬件驱动
+ * 架构分层："main → Middlewares → BSP"
+ *   1. 实时控制任务（app_main）：2s 周期传感器采样/风险评估/状态机/显示刷新 + 100ms 周期按键与声光服务，永不被网络或音频阻塞。
+ *   2. 后台网络上报任务（net_report_task）：通过队列异步消费状态快照并执行 HTTP 与 RainMaker 云端上报。
+ *   3. 后台音频交互任务（audio_service_task）：独占半双工 I2S 总线，串行处理 3s 录音上传与 TTS/本地语音播报。
  */
 
+#include <inttypes.h>
+#include <stdbool.h>
+#include <string.h>
+
 #include "freertos/FreeRTOS.h"   /* FreeRTOS 内核（任务调度、tick、延时） */
-#include "freertos/task.h"       /* vTaskDelay / xTaskGetTickCount */
+#include "freertos/queue.h"      /* FreeRTOS 消息队列 */
+#include "freertos/task.h"       /* vTaskDelay / xTaskCreate / xTaskGetTickCount */
 #include "esp_err.h"             /* ESP-IDF 统一错误码 */
 #include "esp_event.h"           /* 事件驱动框架 */
 #include "esp_log.h"             /* 日志宏 ESP_LOGI/ESP_LOGW/ESP_LOGE */
 #include "esp_netif.h"           /* 网络接口框架（Wi-Fi 联网需要） */
 #include "driver/gpio.h"         /* GPIO 驱动 */
+#include "sdkconfig.h"           /* menuconfig 配置宏 */
 
 /* ---- 本项目 BSP 层（硬件驱动）---- */
 #include "BSP_INMP441.h"         /* I2S 麦克风 */
@@ -47,28 +45,52 @@
 #define TAG "SENSOR_DEMO"  /* 串口日志标签 */
 
 /* ================================================================
- * 测试开关：编译期可以单独启用某个硬件模块的独立测试
- *
- * 正常业务运行时这些应该全部为 0（除了语音上传测试）。
- * 需要单独调试某个模块时，把对应宏改为 1 重新编译烧录。
+ * 测试开关：由 main/Kconfig.projbuild（idf.py menuconfig）统一管理
  * ================================================================ */
 
-#define ENABLE_LD2410B_UART_TEST 0       /* LD2410B 雷达 UART 独立测试模式 */
+#ifdef CONFIG_ELDER_ALERT_LD2410B_UART_TEST
+#define ENABLE_LD2410B_UART_TEST 1
+#else
+#define ENABLE_LD2410B_UART_TEST 0
+#endif
+
 #define LD2410B_TEST_UART_NUM    UART_NUM_1
 #define LD2410B_TEST_TX_GPIO     GPIO_NUM_18
 #define LD2410B_TEST_RX_GPIO     GPIO_NUM_16
 #define LD2410B_TEST_BAUD_RATE   BSP_LD2410B_DEFAULT_BAUD_RATE
 
-#define ENABLE_INMP441_LEVEL_TEST  0     /* INMP441 麦克风音量串口测试模式 */
+#ifdef CONFIG_ELDER_ALERT_INMP441_LEVEL_TEST
+#define ENABLE_INMP441_LEVEL_TEST 1
+#else
+#define ENABLE_INMP441_LEVEL_TEST 0
+#endif
 
-#define ENABLE_INMP441_UPLOAD_TEST 1     /* 语音上传测试（GPIO17 按键录音+上传云端 ASR） */
+#ifdef CONFIG_ELDER_ALERT_INMP441_UPLOAD_TEST
+#define ENABLE_INMP441_UPLOAD_TEST 1
+#else
+#define ENABLE_INMP441_UPLOAD_TEST 0
+#endif
+
 #define INMP441_TEST_BCLK_GPIO     GPIO_NUM_12
 #define INMP441_TEST_WS_GPIO       GPIO_NUM_13
 #define INMP441_TEST_DIN_GPIO      GPIO_NUM_14
-#define INMP441_UPLOAD_RECORD_MS   3000U  /* 每次录音时长 3 秒 */
+#ifdef CONFIG_ELDER_ALERT_INMP441_UPLOAD_RECORD_MS
+#define INMP441_UPLOAD_RECORD_MS   ((uint32_t)CONFIG_ELDER_ALERT_INMP441_UPLOAD_RECORD_MS)
+#else
+#define INMP441_UPLOAD_RECORD_MS   3000U
+#endif
 
-#define ENABLE_MAX98357A_OUTPUT_TEST 0   /* 开机功放测试音（3声滴滴） */
-#define ENABLE_MAX98357A_UPLOAD_OK_PROMPT 1 /* 录音上传成功后播放云端/本地提示音 */
+#ifdef CONFIG_ELDER_ALERT_MAX98357A_OUTPUT_TEST
+#define ENABLE_MAX98357A_OUTPUT_TEST 1
+#else
+#define ENABLE_MAX98357A_OUTPUT_TEST 0
+#endif
+
+#ifdef CONFIG_ELDER_ALERT_MAX98357A_UPLOAD_OK_PROMPT
+#define ENABLE_MAX98357A_UPLOAD_OK_PROMPT 1
+#else
+#define ENABLE_MAX98357A_UPLOAD_OK_PROMPT 0
+#endif
 
 /* MAX98357A 功放引脚 */
 #define MAX98357A_TEST_BCLK_GPIO     GPIO_NUM_12
@@ -76,8 +98,37 @@
 #define MAX98357A_TEST_DOUT_GPIO     GPIO_NUM_15
 #define MAX98357A_TEST_SD_GPIO       GPIO_NUM_21  /* SD=Shutdown 关断引脚，注意不能和 I2C_SDA(GPIO4) 共用 */
 
+/* 后台任务队列与资源配置 */
+#define NET_REPORT_QUEUE_LEN         8U
+#define NET_REPORT_TASK_STACK_BYTES  6144U
+#define NET_REPORT_TASK_PRIO         (tskIDLE_PRIORITY + 2)
+
+#define AUDIO_CMD_QUEUE_LEN          8U
+#define AUDIO_TASK_STACK_BYTES       8192U
+#define AUDIO_TASK_PRIO              (tskIDLE_PRIORITY + 3)
+#define AUDIO_EVENT_KEY_MAX_LEN      48U
+
+typedef struct {
+    app_state_t state;
+    sensor_hub_data_t sensor_data;
+    risk_result_t risk_result;
+} net_report_msg_t;
+
+typedef enum {
+    AUDIO_CMD_STATE_PROMPT = 0,
+    AUDIO_CMD_RECORD_AND_UPLOAD,
+} audio_cmd_type_t;
+
+typedef struct {
+    audio_cmd_type_t type;
+    char event_key[AUDIO_EVENT_KEY_MAX_LEN];
+} audio_cmd_msg_t;
+
+static QueueHandle_t s_net_report_queue = NULL;
+static QueueHandle_t s_audio_cmd_queue = NULL;
+
 /* ================================================================
- * 独立测试模式函数（仅当对应宏开启时编译）
+ * 独立测试模式函数（仅当对应 Kconfig 选项开启时编译）
  * ================================================================ */
 
 #if ENABLE_LD2410B_UART_TEST
@@ -173,107 +224,6 @@ static void mute_max98357a_early(void)
     ESP_LOGI(TAG, "MAX98357A SD muted on GPIO%d", MAX98357A_TEST_SD_GPIO);
 }
 
-/* ---- 语音上传测试相关 ---- */
-
-#if ENABLE_INMP441_UPLOAD_TEST
-static bool s_speech_upload_ready = false;
-
-static const speech_uploader_config_t s_speech_config = {
-    .bclk_gpio = INMP441_TEST_BCLK_GPIO, .ws_gpio = INMP441_TEST_WS_GPIO,
-    .data_in_gpio = INMP441_TEST_DIN_GPIO, .sample_rate_hz = BSP_INMP441_DEFAULT_SAMPLE_RATE_HZ,
-};
-
-static void init_inmp441_upload_test(void)
-{
-    esp_err_t ret = SpeechUploader_Init(&s_speech_config);
-    if (ret != ESP_OK) { ESP_LOGW(TAG, "SpeechUploader init failed: %s", esp_err_to_name(ret)); return; }
-    s_speech_upload_ready = true;
-    ESP_LOGI(TAG, "speech upload test ready, press GPIO17 record key to upload a short WAV");
-}
-
-#if ENABLE_MAX98357A_UPLOAD_OK_PROMPT
-/**
- * 录音上传成功后的提示音播报：
- * 优先尝试云端动态 TTS 回复音频 → 失败则回退到本地固定中文人声"我听到了"
- */
-static esp_err_t play_upload_ok_prompt(void)
-{
-    const bsp_max98357a_config_t amp_config = {
-        .bclk_gpio = MAX98357A_TEST_BCLK_GPIO, .ws_gpio = MAX98357A_TEST_WS_GPIO,
-        .data_out_gpio = MAX98357A_TEST_DOUT_GPIO, .sd_gpio = MAX98357A_TEST_SD_GPIO,
-        .sample_rate_hz = BSP_MAX98357A_DEFAULT_SAMPLE_RATE_HZ,
-    };
-
-    esp_err_t ret = SpeechReplyPlayer_PlayLatest(&amp_config);
-    if (ret == ESP_OK) { return ESP_OK; }  /* 云端 TTS 播放成功 */
-
-    ESP_LOGW(TAG, "dynamic reply playback failed, fallback to local prompt: %s", esp_err_to_name(ret));
-    return VoicePrompt_PlayUploadOk(&amp_config);  /* 回退到本地"我听到了" */
-}
-#endif
-
-/* 播放状态播报音频（云端 TTS 生成的状态过渡语音） */
-static esp_err_t play_state_voice_prompt(const char *event_key)
-{
-    if (event_key == NULL || event_key[0] == '\0') { return ESP_ERR_INVALID_ARG; }
-
-    const bsp_max98357a_config_t amp_config = {
-        .bclk_gpio = MAX98357A_TEST_BCLK_GPIO, .ws_gpio = MAX98357A_TEST_WS_GPIO,
-        .data_out_gpio = MAX98357A_TEST_DOUT_GPIO, .sd_gpio = MAX98357A_TEST_SD_GPIO,
-        .sample_rate_hz = BSP_MAX98357A_DEFAULT_SAMPLE_RATE_HZ,
-    };
-
-    ESP_LOGI(TAG, "play state voice prompt event_key=%s", event_key);
-    return SpeechReplyPlayer_PlayEventKey(&amp_config, event_key);
-}
-
-/** 消费 AppController 产生的待播报状态语音事件 */
-static void service_pending_state_voice_prompt(void)
-{
-    const char *event_key = AppController_TakePendingVoicePromptKey();
-    if (event_key == NULL) { return; }  /* 没有新的状态过渡事件 */
-
-    esp_err_t ret = play_state_voice_prompt(event_key);
-    if (ret != ESP_OK) { ESP_LOGW(TAG, "state voice prompt failed event_key=%s err=%s", event_key, esp_err_to_name(ret)); }
-}
-
-/**
- * 语音上传测试的周期性服务函数：
- * 检测 GPIO17 录音键 → 录制 3 秒 WAV → HTTP POST 到云端 ASR
- * → 半双工切换到 MAX98357A → 播放云端或本地提示音 → 恢复录音链路
- */
-static void service_inmp441_upload_test(void)
-{
-    if (!s_speech_upload_ready) { return; }
-
-    bool record_requested = false;
-    esp_err_t ret = InputController_GetRecordEvent(&record_requested);
-    if (ret != ESP_OK) { ESP_LOGW(TAG, "record key check failed: %s", esp_err_to_name(ret)); return; }
-    if (!record_requested) { return; }
-
-    ESP_LOGI(TAG, "record key pressed, record and upload speech");
-    ret = SpeechUploader_RecordWavAndUpload(INMP441_UPLOAD_RECORD_MS);
-    if (ret != ESP_OK) { ESP_LOGW(TAG, "speech upload test failed: %s", esp_err_to_name(ret)); return; }
-
-#if ENABLE_MAX98357A_UPLOAD_OK_PROMPT
-    /* 半双工切换：释放 INMP441 I2S RX → 播放提示音 → 恢复 INMP441 */
-    ESP_LOGI(TAG, "speech upload success, switch I2S to speaker prompt");
-    s_speech_upload_ready = false;
-    ret = SpeechUploader_Deinit();
-    if (ret != ESP_OK) {
-        ESP_LOGW(TAG, "SpeechUploader deinit failed, skip speaker prompt: %s", esp_err_to_name(ret));
-        init_inmp441_upload_test();
-        return;
-    }
-
-    ret = play_upload_ok_prompt();
-    if (ret != ESP_OK) { ESP_LOGW(TAG, "upload ok prompt failed: %s", esp_err_to_name(ret)); }
-
-    init_inmp441_upload_test();  /* 恢复录音链路 */
-#endif
-}
-#endif
-
 #if ENABLE_MAX98357A_OUTPUT_TEST
 /* MAX98357A 功放开机测试音：播放 3 声短滴滴（1kHz 方波） */
 static void run_max98357a_output_test(void)
@@ -301,6 +251,224 @@ static void run_max98357a_output_test(void)
 }
 #endif
 
+/* ================================================================
+ * 后台任务 1：云端上报任务（HTTP + RainMaker）
+ * 通过队列接收快照，防止网络超时阻塞核心 SOS/声光/显示循环
+ * ================================================================ */
+
+static void net_report_task(void *arg)
+{
+    (void)arg;
+    net_report_msg_t msg = {0};
+
+    while (1) {
+        if (xQueueReceive(s_net_report_queue, &msg, portMAX_DELAY) != pdTRUE) {
+            continue;
+        }
+
+        esp_err_t ret = HttpAlertReporter_Process(msg.state, &msg.sensor_data, &msg.risk_result);
+        if (ret != ESP_OK) {
+            ESP_LOGW(TAG, "HttpAlertReporter process failed: %s", esp_err_to_name(ret));
+        }
+
+        ret = RainMakerReporter_Process(msg.state, &msg.sensor_data, &msg.risk_result);
+        if (ret != ESP_OK) {
+            ESP_LOGW(TAG, "RainMakerReporter process failed: %s", esp_err_to_name(ret));
+        }
+    }
+}
+
+static void enqueue_net_report(app_state_t state,
+                               const sensor_hub_data_t *sensor_data,
+                               const risk_result_t *risk_result)
+{
+    if (s_net_report_queue == NULL || sensor_data == NULL || risk_result == NULL) {
+        return;
+    }
+
+    net_report_msg_t msg = {
+        .state = state,
+        .sensor_data = *sensor_data,
+        .risk_result = *risk_result,
+    };
+
+    /* 非阻塞入队，保证实时核心循环永不卡顿 */
+    if (xQueueSend(s_net_report_queue, &msg, 0) != pdTRUE) {
+        ESP_LOGW(TAG, "net report queue full, drop stale snapshot");
+    }
+}
+
+/* ================================================================
+ * 后台任务 2：音频交互任务（独占半双工 I2S 总线）
+ * 统一串行管理 INMP441 录音上传与 MAX98357A 播报，避免 I2S 资源竞争
+ * ================================================================ */
+
+static bool s_speech_upload_ready = false;
+
+static const bsp_max98357a_config_t s_amp_config = {
+    .bclk_gpio = MAX98357A_TEST_BCLK_GPIO,
+    .ws_gpio = MAX98357A_TEST_WS_GPIO,
+    .data_out_gpio = MAX98357A_TEST_DOUT_GPIO,
+    .sd_gpio = MAX98357A_TEST_SD_GPIO,
+    .sample_rate_hz = BSP_MAX98357A_DEFAULT_SAMPLE_RATE_HZ,
+};
+
+#if ENABLE_INMP441_UPLOAD_TEST
+static const speech_uploader_config_t s_speech_config = {
+    .bclk_gpio = INMP441_TEST_BCLK_GPIO,
+    .ws_gpio = INMP441_TEST_WS_GPIO,
+    .data_in_gpio = INMP441_TEST_DIN_GPIO,
+    .sample_rate_hz = BSP_INMP441_DEFAULT_SAMPLE_RATE_HZ,
+};
+
+static void init_inmp441_upload_channel(void)
+{
+    esp_err_t ret = SpeechUploader_Init(&s_speech_config);
+    if (ret != ESP_OK) {
+        ESP_LOGW(TAG, "SpeechUploader init failed: %s", esp_err_to_name(ret));
+        s_speech_upload_ready = false;
+        return;
+    }
+    s_speech_upload_ready = true;
+}
+
+static void release_inmp441_if_active(void)
+{
+    if (!s_speech_upload_ready) {
+        return;
+    }
+    s_speech_upload_ready = false;
+    esp_err_t ret = SpeechUploader_Deinit();
+    if (ret != ESP_OK) {
+        ESP_LOGW(TAG, "SpeechUploader deinit failed: %s", esp_err_to_name(ret));
+    }
+}
+
+#if ENABLE_MAX98357A_UPLOAD_OK_PROMPT
+static esp_err_t play_upload_ok_prompt(void)
+{
+    esp_err_t ret = SpeechReplyPlayer_PlayLatest(&s_amp_config);
+    if (ret == ESP_OK) {
+        return ESP_OK;  /* 云端 TTS 播放成功 */
+    }
+
+    ESP_LOGW(TAG, "dynamic reply playback failed, fallback to local prompt: %s", esp_err_to_name(ret));
+    return VoicePrompt_PlayUploadOk(&s_amp_config);  /* 回退到本地"我听到了" */
+}
+#endif
+#endif
+
+static void audio_service_task(void *arg)
+{
+    (void)arg;
+    audio_cmd_msg_t cmd = {0};
+
+#if ENABLE_INMP441_UPLOAD_TEST
+    init_inmp441_upload_channel();
+    if (s_speech_upload_ready) {
+        ESP_LOGI(TAG, "speech upload task ready, press GPIO17 record key to upload a short WAV");
+    }
+#endif
+
+    while (1) {
+        if (xQueueReceive(s_audio_cmd_queue, &cmd, portMAX_DELAY) != pdTRUE) {
+            continue;
+        }
+
+        if (cmd.type == AUDIO_CMD_STATE_PROMPT) {
+            if (cmd.event_key[0] == '\0') {
+                continue;
+            }
+#if ENABLE_INMP441_UPLOAD_TEST
+            release_inmp441_if_active();  /* 释放 I2S RX 后再切换为 I2S TX 播报 */
+#endif
+            ESP_LOGI(TAG, "play state voice prompt event_key=%s", cmd.event_key);
+            esp_err_t ret = SpeechReplyPlayer_PlayEventKey(&s_amp_config, cmd.event_key);
+            if (ret != ESP_OK) {
+                ESP_LOGW(TAG, "state voice prompt failed event_key=%s err=%s",
+                         cmd.event_key, esp_err_to_name(ret));
+            }
+#if ENABLE_INMP441_UPLOAD_TEST
+            init_inmp441_upload_channel();
+#endif
+        } else if (cmd.type == AUDIO_CMD_RECORD_AND_UPLOAD) {
+#if ENABLE_INMP441_UPLOAD_TEST
+            if (!s_speech_upload_ready) {
+                init_inmp441_upload_channel();
+            }
+            if (!s_speech_upload_ready) {
+                continue;
+            }
+
+            ESP_LOGI(TAG, "record key pressed, record and upload speech");
+            esp_err_t ret = SpeechUploader_RecordWavAndUpload(INMP441_UPLOAD_RECORD_MS);
+            if (ret != ESP_OK) {
+                ESP_LOGW(TAG, "speech upload failed: %s", esp_err_to_name(ret));
+                continue;
+            }
+
+#if ENABLE_MAX98357A_UPLOAD_OK_PROMPT
+            ESP_LOGI(TAG, "speech upload success, switch I2S to speaker prompt");
+            release_inmp441_if_active();
+            ret = play_upload_ok_prompt();
+            if (ret != ESP_OK) {
+                ESP_LOGW(TAG, "upload ok prompt failed: %s", esp_err_to_name(ret));
+            }
+            init_inmp441_upload_channel();
+#endif
+#endif
+        }
+    }
+}
+
+static void enqueue_pending_state_voice_prompt(void)
+{
+    if (s_audio_cmd_queue == NULL) {
+        return;
+    }
+
+    const char *event_key = AppController_TakePendingVoicePromptKey();
+    if (event_key == NULL || event_key[0] == '\0') {
+        return;
+    }
+
+    audio_cmd_msg_t cmd = {
+        .type = AUDIO_CMD_STATE_PROMPT,
+    };
+    strncpy(cmd.event_key, event_key, sizeof(cmd.event_key) - 1U);
+    cmd.event_key[sizeof(cmd.event_key) - 1U] = '\0';
+
+    if (xQueueSend(s_audio_cmd_queue, &cmd, 0) != pdTRUE) {
+        ESP_LOGW(TAG, "audio cmd queue full, drop state prompt=%s", cmd.event_key);
+    }
+}
+
+static void poll_and_enqueue_record_event(void)
+{
+#if ENABLE_INMP441_UPLOAD_TEST
+    if (s_audio_cmd_queue == NULL) {
+        return;
+    }
+
+    bool record_requested = false;
+    esp_err_t ret = InputController_GetRecordEvent(&record_requested);
+    if (ret != ESP_OK) {
+        ESP_LOGW(TAG, "record key check failed: %s", esp_err_to_name(ret));
+        return;
+    }
+    if (!record_requested) {
+        return;
+    }
+
+    audio_cmd_msg_t cmd = {
+        .type = AUDIO_CMD_RECORD_AND_UPLOAD,
+    };
+    if (xQueueSend(s_audio_cmd_queue, &cmd, 0) != pdTRUE) {
+        ESP_LOGW(TAG, "audio cmd queue busy, ignore duplicate record press");
+    }
+#endif
+}
+
 /* ---- 联网基础环境准备 ---- */
 static esp_err_t prepare_connectivity_primitives(void)
 {
@@ -312,80 +480,6 @@ static esp_err_t prepare_connectivity_primitives(void)
 
     return ESP_OK;
 }
-
-/*
- * ================================================================
- * 系统总架构说明
- *
- * 这份工程按 "main → Middlewares → BSP" 三层来组织。
- * 读代码时建议也按这个顺序往下看，因为控制权就是这样一层层往下分发的。
- *
- * 1. 顶层 main
- *    `app_main()` 只做总调度，不直接碰具体硬件。
- *    它负责：
- *    - 按顺序初始化所有中间层模块
- *    - 周期性拉取一次完整传感器快照
- *    - 把快照送给风险判断模块
- *    - 把风险结果送给应用状态机
- *    - 再把状态同步给事件日志和显示模块
- *    - 在两次采样之间，持续处理按键和声光提醒刷新
- *
- * 2. 中间件层
- *    这一层负责"业务编排"，把多个底层硬件能力组合成可用的系统行为。
- *
- *    - SensorHub：统一管理 AHT20/BH1750/MQ2/LD2410B
- *    - RiskEngine：根据传感器数据和上下文做风险判定
- *    - AppController：状态机核心，管理 NORMAL/REMIND/ALARM/SOS
- *    - AlertController：状态→声光提醒的翻译器
- *    - InputController：确认键/SOS键/录音键事件封装
- *    - DisplayController：LVGL TFT 界面渲染
- *    - EventLog：异常事件环形缓冲区
- *    - WiFiManager：Wi-Fi + BLE配网 + SNTP 授时
- *    - HttpAlertReporter：HTTP POST JSON 到腾讯云
- *    - RainMakerReporter：ESP RainMaker 备选上报
- *    - SpeechUploader：INMP441 录音 + WAV 上传 ASR
- *    - SpeechReplyPlayer：云端 TTS WAV 下载 + MAX98357A 播放
- *    - VoicePrompt：本地固定 PCM 语音
- *
- * 3. BSP 底层
- *    这一层直接操作具体硬件，是"设备驱动适配层"。
- *
- *    - BSP_I2C：共享 I2C 总线
- *    - BSP_AHT20/BSP_BH1750：I2C 传感器
- *    - BSP_MQ2：ADC 烟雾/气体采样
- *    - BSP_LD2410B：毫米波人体存在 UART 驱动
- *    - BSP_INMP441：I2S MEMS 麦克风驱动
- *    - BSP_MAX98357A：I2S D类功放驱动
- *    - BSP_Alert：LED + 蜂鸣器输出
- *    - BSP_OLED：SSD1306 备选显示
- *    - BSP_TFT：ST7735 SPI 彩屏
- *    - KEY：按键扫描与中断事件
- *
- * 4. 一次完整主循环的控制流
- *    app_main() 外层 while(1) 每约 2 秒执行：
- *    1) SensorHub_Read()          → 采集一帧完整传感器数据
- *    2) AppController_UpdateContext() → 更新活动/休息上下文
- *    3) RiskEngine_Evaluate()     → 计算当前风险等级与原因
- *    4) AppController_Process()   → 根据风险结果更新状态机
- *    5) EventLog_Update()         → 异常状态记录
- *    6) HttpAlertReporter_Process() → 云端上报
- *    7) DisplayController_Update() → 刷新 TFT 显示
- *    8) 内层 20×100ms 服务循环：
- *       - 检测确认键长按 8s（重置 Wi-Fi）
- *       - AppController_Service()（按键/超时/冷却处理）
- *       - 消费状态播报语音事件
- *       - DisplayController_Service(100)（推进 LVGL）
- *       - 语音上传测试服务
- *
- * 5. 状态优先级
- *    SOS > ALARM > REMIND > NORMAL
- *
- * 6. 为什么分成"外层 2s 采样 + 内层 100ms 服务"
- *    - 外层采样周期负责环境感知，不需要太快（温度/光照变化很慢）
- *    - 内层服务周期负责交互响应，必须更及时（按键要立即响应）
- *    这样既能控制采样节奏，又能保证按键和提醒模式切换不迟钝。
- * ================================================================
- */
 
 void app_main(void)
 {
@@ -406,7 +500,7 @@ void app_main(void)
     run_max98357a_output_test();
 #endif
 
-    /* ====== 初始化阶段（按依赖顺序，共 9 步）====== */
+    /* ====== 初始化阶段（按依赖顺序）====== */
 
     /* 第 1 步：传感器中枢——初始化所有数据采集链路（I2C/AHT20/BH1750/MQ2/LD2410B） */
     esp_err_t ret = SensorHub_Init();
@@ -446,64 +540,60 @@ void app_main(void)
     ret = HttpAlertReporter_Init();
     if (ret != ESP_OK) { ESP_LOGW(TAG, "HttpAlertReporter init failed: %s", esp_err_to_name(ret)); }
 
-    /* 第 9 步：语音上传测试（如果编译时开启） */
-#if ENABLE_INMP441_UPLOAD_TEST
-    init_inmp441_upload_test();
-#endif
+    /* 第 9 步：创建后台云端上报任务与音频交互任务，解除主循环网络/音频阻塞 */
+    s_net_report_queue = xQueueCreate(NET_REPORT_QUEUE_LEN, sizeof(net_report_msg_t));
+    if (s_net_report_queue == NULL ||
+        xTaskCreate(net_report_task, "net_report_task", NET_REPORT_TASK_STACK_BYTES,
+                    NULL, NET_REPORT_TASK_PRIO, NULL) != pdPASS) {
+        ESP_LOGW(TAG, "net_report_task create failed, cloud reporting disabled");
+    }
 
-    /* ====== 主业务循环 ====== */
+    s_audio_cmd_queue = xQueueCreate(AUDIO_CMD_QUEUE_LEN, sizeof(audio_cmd_msg_t));
+    if (s_audio_cmd_queue == NULL ||
+        xTaskCreate(audio_service_task, "audio_svc_task", AUDIO_TASK_STACK_BYTES,
+                    NULL, AUDIO_TASK_PRIO, NULL) != pdPASS) {
+        ESP_LOGW(TAG, "audio_service_task create failed, voice interaction disabled");
+    }
+
+    /* ====== 实时核心调度主循环（永不被网络/音频阻塞） ====== */
     while (1) {
         sensor_hub_data_t sensor_data = {0};
         risk_result_t risk_result = {0};
         risk_context_t risk_context = {0};
 
         /* ---- 外层：2 秒一个完整采样周期 ---- */
-
         ret = SensorHub_Read(&sensor_data);
         if (ret == ESP_OK) {
-            /* A. 更新上下文（活动时间、休息判断、距离追踪） */
             ret = AppController_UpdateContext(&sensor_data);
             if (ret != ESP_OK) { ESP_LOGE(TAG, "AppController context update failed: %s", esp_err_to_name(ret)); }
 
-            /* B. 构建风险上下文 */
             risk_context.now_ms = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
             risk_context.inactive_ms = AppController_GetInactiveTimeMs();
             risk_context.manual_sos_active = AppController_IsSosLatched();
             risk_context.remind_timeout_active = AppController_IsRemindTimeoutLatched();
             risk_context.rest_context_active = AppController_IsRestContextActive();
 
-            /* C. 风险评估：把传感器数据 + 上下文 → 风险结论 */
             RiskEngine_Evaluate(&sensor_data, &risk_context, &risk_result);
 
-            /* D. 状态机推进：根据风险结论更新 NORMAL/REMIND/ALARM/SOS */
             ret = AppController_Process(&sensor_data, &risk_result);
             if (ret != ESP_OK) { ESP_LOGE(TAG, "AppController process failed: %s", esp_err_to_name(ret)); }
 
-            /* E. 事件日志：异常状态变化时记录现场快照 */
             ret = EventLog_Update(AppController_GetState(), &sensor_data, &risk_result);
             if (ret != ESP_OK) { ESP_LOGE(TAG, "EventLog update failed: %s", esp_err_to_name(ret)); }
 
-            /* F. HTTP 云端上报（事件 + 周期遥测） */
-            ret = HttpAlertReporter_Process(AppController_GetState(), &sensor_data, &risk_result);
-            if (ret != ESP_OK) { ESP_LOGW(TAG, "HttpAlertReporter process failed: %s", esp_err_to_name(ret)); }
+            /* 通过队列投递至后台网络任务，不阻塞本地安全闭环 */
+            enqueue_net_report(AppController_GetState(), &sensor_data, &risk_result);
 
-            /* G. RainMaker 上报（备选路线） */
-            ret = RainMakerReporter_Process(AppController_GetState(), &sensor_data, &risk_result);
-            if (ret != ESP_OK) { ESP_LOGW(TAG, "RainMakerReporter process failed: %s", esp_err_to_name(ret)); }
-
-            /* H. 更新 TFT 显示：始终根据最终状态来刷新 */
             ret = DisplayController_Update(AppController_GetState(), &sensor_data, &risk_result);
             if (ret != ESP_OK) { ESP_LOGW(TAG, "DisplayController update failed: %s", esp_err_to_name(ret)); }
 
-            /* I. 消费状态播报语音事件 */
-            service_pending_state_voice_prompt();
+            enqueue_pending_state_voice_prompt();
         } else {
             ESP_LOGE(TAG, "SensorHub read failed: %s", esp_err_to_name(ret));
         }
 
         /* ---- 内层：20 × 100ms ≈ 2s 高频服务循环 ---- */
         for (int i = 0; i < 20; ++i) {
-            /* 检测确认键长按 8 秒 → 清除 Wi-Fi 配网信息并重启 */
             bool reset_wifi_requested = false;
             ret = InputController_GetConfirmLongPressEvent(&reset_wifi_requested);
             if (ret == ESP_OK && reset_wifi_requested) {
@@ -514,21 +604,17 @@ void app_main(void)
                 ESP_LOGE(TAG, "Confirm long press check failed: %s", esp_err_to_name(ret));
             }
 
-            /* 状态机高频服务（按键处理、超时升级、冷却计时、声光刷新） */
             ret = AppController_Service();
             if (ret != ESP_OK) { ESP_LOGE(TAG, "AppController service failed: %s", esp_err_to_name(ret)); }
 
-            /* 再次检查有无状态的语音播报要播放 */
-            service_pending_state_voice_prompt();
+            enqueue_pending_state_voice_prompt();
 
-            /* 推进 LVGL tick（100ms） */
             ret = DisplayController_Service(100);
             if (ret != ESP_OK) { ESP_LOGW(TAG, "DisplayController service failed: %s", esp_err_to_name(ret)); }
 
-#if ENABLE_INMP441_UPLOAD_TEST
-            service_inmp441_upload_test();
-#endif
-            vTaskDelay(pdMS_TO_TICKS(100));  /* 精确延时 100ms */
+            poll_and_enqueue_record_event();
+
+            vTaskDelay(pdMS_TO_TICKS(100));
         }
     }
 }
