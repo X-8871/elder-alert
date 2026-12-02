@@ -15,8 +15,8 @@ const voicePromptAudioPath = "/api/voice-prompts/audio";
 const maxAlerts = 50;
 const maxSpeechRecords = 10;
 const maxSpeechAudioBytes = 600 * 1024;
-const dashboardUser = "olderalert";
-const dashboardPassword = "88888888";
+const dashboardUser = (process.env.ELDER_DASHBOARD_USER || "olderalert").trim();
+const dashboardPassword = (process.env.ELDER_DASHBOARD_PASSWORD || "").trim();
 const dashboardSessions = new Set();
 const manualVoiceModes = new Set(["CARE", "INTERACT"]);
 const offlineVoiceReply = "已接收到信息。如有紧急情况，请按红色按钮。网络暂不可用。";
@@ -1089,6 +1089,9 @@ app.get("/login.css", (req, res) => {
 });
 
 app.post("/api/login", (req, res) => {
+  if (!dashboardPassword) {
+    return res.status(503).json({ ok: false, message: "服务端未配置 ELDER_DASHBOARD_PASSWORD" });
+  }
   const username = String(req.body?.username || "");
   const password = String(req.body?.password || "");
   if (!safeStringEqual(username, dashboardUser) || !safeStringEqual(password, dashboardPassword)) {

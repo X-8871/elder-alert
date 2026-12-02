@@ -275,13 +275,13 @@ static void wifi_event_handler(void *arg,
             break;
 
         case NETWORK_PROV_WIFI_CRED_RECV: {
-            /* 收到手机发来的 Wi-Fi 凭据（SSID + 密码），仅记录日志，不改变状态 */
+            /* 收到手机发来的 Wi-Fi 凭据（仅记录 SSID 与密码长度，避免串口明文打印密码） */
             wifi_sta_config_t *wifi_sta_cfg = (wifi_sta_config_t *)event_data;
             if (wifi_sta_cfg != NULL) {
                 ESP_LOGI(TAG,
-                         "received Wi-Fi credentials ssid=%s password=%s",
+                         "received Wi-Fi credentials ssid=%s (password_len=%u)",
                          (const char *)wifi_sta_cfg->ssid,
-                         (const char *)wifi_sta_cfg->password);
+                         (unsigned)strlen((const char *)wifi_sta_cfg->password));
             }
             break;
         }

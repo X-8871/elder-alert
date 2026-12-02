@@ -382,8 +382,8 @@ Expected:
 
 Use browser or HTTP cookie flow with:
 
-- username: `olderalert`
-- password: `88888888`
+- username: `$ELDER_DASHBOARD_USER` (default `olderalert`)
+- password: `$ELDER_DASHBOARD_PASSWORD` (configured via environment variable)
 
 Expected:
 
